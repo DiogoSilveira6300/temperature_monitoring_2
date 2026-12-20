@@ -1,4 +1,3 @@
-import random
 import requests
 from flask import Flask, jsonify, request
 import json
@@ -9,8 +8,16 @@ app = Flask(__name__)
 with open("configs/ingestion.json") as f:
     config = json.load(f)
 
-TARGET_NODE = config["target_node"]
-STORAGE_NODES = config["storage_nodes"]
+REGISTRY_URL = config["registry_url"]
+TARGET_NODE = config.get("target_node")
+
+
+def resolve_target_node():
+    if TARGET_NODE:
+        return TARGET_NODE
+    response = requests.get(f"{REGISTRY_URL}/services/storage-node", timeout=5)
+    response.raise_for_status()
+    return response.json()["url"]
 
 @app.route('/ingest', methods=['POST'])
 def ingest():
@@ -33,7 +40,8 @@ def ingest():
         return jsonify({"error": "Certificate does not match device_id"}), 403
 
     try:
-        response = requests.post(f"{TARGET_NODE}/store", json=data)
+        target_node = resolve_target_node()
+        response = requests.post(f"{target_node}/store", json=data)
         response.raise_for_status()
         return response.json()
     except requests.RequestException as e:

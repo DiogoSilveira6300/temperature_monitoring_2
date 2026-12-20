@@ -1,12 +1,6 @@
 {
     "registry_url": "http://localhost:5050",
     "service_name": "ingestion-service",
-    "storage_nodes": [
-        "http://localhost:5101",
-        "http://localhost:5102",
-        "http://localhost:5103",
-        "http://localhost:5104"
-    ],
     "target_node": "http://localhost:5101",
     "port": 5001
 }
