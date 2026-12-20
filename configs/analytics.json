@@ -1,0 +1,9 @@
+{
+	"service_name": "analytics-service",
+	"service_url": "http://localhost:5003",
+	"role": "consumer",
+	"registry_endpoint": "http://localhost:5050",
+	"host": "0.0.0.0",
+	"port": 5000,
+	"storage_service_name": "storage-node"
+}

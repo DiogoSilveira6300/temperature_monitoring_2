@@ -1,0 +1,5 @@
+{
+    "ingestion_service_name": "ingestion-service",
+    "device_id": "sensor-1",
+    "registry_endpoint": "http://localhost:5050"
+}
