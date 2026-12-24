@@ -2,5 +2,6 @@
     "registry_url": "http://localhost:5050",
     "service_name": "ingestion-service",
     "target_node": "http://localhost:5101",
+    "host": "127.0.0.1",
     "port": 5001
 }

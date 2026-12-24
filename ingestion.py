@@ -67,4 +67,6 @@ if __name__ == '__main__':
 
     register(config["registry_url"])
 
-    app.run(port=config["port"], ssl_context=context)
+    host = config.get("host", "127.0.0.1")
+    port = config.get("port", 5000)
+    app.run(host=host, port=port, ssl_context=context)

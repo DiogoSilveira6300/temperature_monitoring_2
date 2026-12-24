@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import requests
 from flask import Flask, jsonify, request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import time
 
 app = Flask(__name__)
@@ -25,8 +26,6 @@ RETREAT = None
 # is no value held by more than half of the votes (e.g. a tie).
 def majority(values):
     counts = Counter(values)
-    if not counts:
-        return RETREAT
     value, count = counts.most_common(1)[0]
     if count > len(values) / 2:
         return value
@@ -163,6 +162,40 @@ def peers_for_decision(node, decision_id, registry_url):
         return peers
 
 
+def send_peer_message(node, peer, endpoint, payload, deadline):
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        print(
+            f"Node {node.id}: deadline expired before sending {endpoint} to peer {peer['id']}.",
+            flush=True,
+        )
+        return
+
+    try:
+        response = requests.post(
+            f"{peer['url']}/{endpoint}", json=payload, timeout=remaining
+        )
+        response.raise_for_status()
+    except requests.RequestException as error:
+        print(
+            f"Node {node.id}: failed to send {endpoint} to peer {peer['id']}: {error}",
+            flush=True,
+        )
+
+
+def broadcast(node, peers, endpoint, payload, deadline):
+    if not peers:
+        return
+
+    with ThreadPoolExecutor(max_workers=len(peers)) as executor:
+        futures = [
+            executor.submit(send_peer_message, node, peer, endpoint, payload, deadline)
+            for peer in peers
+        ]
+        for future in futures:
+            future.result()
+
+
 def store_if_finalized(node, decision_id, transaction_id):
     with lock:
         # Prevent double finalization for the same instance
@@ -196,6 +229,11 @@ def store_if_finalized(node, decision_id, transaction_id):
         decision = majority(votes)
         if decision is not None:
             node.accept(decision, transaction_id, decision_id, commander_id)
+        else:
+            print(
+                f"Node {node.id}: decision {decision_id} could not reach a majority - RETREAT.",
+                flush=True,
+            )
         
         node.finalized_decisions.add(decision_id)
 
@@ -216,14 +254,13 @@ def store():
 
     node.decision_deadline[decision_id] = time.time() + node.decision_timeout
 
-    for peer in node.peers:
-        requests.post(f"{peer['url']}/announce", json={
-            "decision_id": decision_id,
-            "commander_id": node.id,
-            "transaction_id": transaction_id,
-            "value": asdict(reading),
-            "decision_deadline": node.decision_deadline.get(decision_id),
-        }, timeout=5)
+    broadcast(node, node.peers, "announce", {
+        "decision_id": decision_id,
+        "commander_id": node.id,
+        "transaction_id": transaction_id,
+        "value": asdict(reading),
+        "decision_deadline": node.decision_deadline[decision_id],
+    }, node.decision_deadline[decision_id])
 
     return jsonify({
         "status": "proposed",
@@ -257,18 +294,15 @@ def announce():
         node.commander_value[decision_id] = value
         node.current_commander[decision_id] = commander_id
 
-    for peer in peers:
-        # Skip commander
-        if peer["id"] == commander_id:
-            continue
-        requests.post(f"{peer['url']}/vote", json={
-            "decision_id": decision_id,
-            "from_id": node.id,
-            "commander_id": commander_id,
-            "transaction_id": transaction_id,
-            "value": asdict(value),
-            "decision_deadline": node.decision_deadline.get(decision_id),
-        }, timeout=5)
+    voting_peers = [peer for peer in peers if peer["id"] != commander_id]
+    broadcast(node, voting_peers, "vote", {
+        "decision_id": decision_id,
+        "from_id": node.id,
+        "commander_id": commander_id,
+        "transaction_id": transaction_id,
+        "value": asdict(value),
+        "decision_deadline": node.decision_deadline[decision_id],
+    }, node.decision_deadline[decision_id])
 
     # Commander announcements may arrive before all votes are collected
     store_if_finalized(node, decision_id, transaction_id)
