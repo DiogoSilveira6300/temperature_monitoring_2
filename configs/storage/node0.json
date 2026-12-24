@@ -3,6 +3,7 @@
   "host": "127.0.0.1",
   "port": 5101,
   "m": 1,
+  "decision_timeout": 2,
   "registry_url": "http://127.0.0.1:5050",
   "service_name": "storage-node-0"
 }

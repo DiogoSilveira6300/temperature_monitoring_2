@@ -1,6 +1,8 @@
 import argparse
 import json
+import math
 import statistics
+import time
 import uuid
 from dataclasses import asdict, replace, dataclass
 import threading
@@ -69,7 +71,15 @@ class Storage:
 
 
 class Node:
-    def __init__(self, id, host, port, storage=None, is_traitor=False):
+    def __init__(self, id, host, port, storage=None, is_traitor=False, vote_delay=0):
+        if isinstance(vote_delay, bool) or not isinstance(vote_delay, (int, float)):
+            raise ValueError("vote_delay must be a non-negative finite number of seconds")
+        try:
+            vote_delay = float(vote_delay)
+        except OverflowError:
+            raise ValueError("vote_delay must be a non-negative finite number of seconds") from None
+        if not math.isfinite(vote_delay) or vote_delay < 0:
+            raise ValueError("vote_delay must be a non-negative finite number of seconds")
         self.id = id
         self.host = host
         self.port = port
@@ -84,6 +94,7 @@ class Node:
         self.finalized_decisions = set()
 
         self.is_traitor = is_traitor
+        self.vote_delay = vote_delay
         self.lies = {}
         self.fake_temperatures = {}
 
@@ -124,7 +135,8 @@ def build_node(config):
         config["host"],
         config["port"],
         Storage(),
-        is_traitor=config.get("traitor", False))
+        is_traitor=config.get("traitor", False),
+        vote_delay=config.get("vote_delay", 0))
     
     node.fake_temperatures = {
         int(recipient_id): temperature 
@@ -238,19 +250,23 @@ def announce():
         node.commander_value[decision_id] = value
         node.current_commander[decision_id] = commander_id
 
+    voting_peers = [peer for peer in node.peers if peer["id"] != commander_id]
+    if node.vote_delay and voting_peers:
+        time.sleep(node.vote_delay)
+
     node.lies = build_lies(node, value) if node.is_traitor else {}
-    for peer in node.peers:
-        # Skip commander
-        if peer["id"] == commander_id:
-            continue
+    for peer in voting_peers:
         sent = node.send_value(value, peer["id"])
-        requests.post(f"{peer['url']}/vote", json={
+        vote = {
             "decision_id": decision_id,
             "from_id": node.id,
             "commander_id": commander_id,
             "transaction_id": transaction_id,
             "value": asdict(sent),
-        }, timeout=5)
+        }
+        if "decision_deadline" in data:
+            vote["decision_deadline"] = data["decision_deadline"]
+        requests.post(f"{peer['url']}/vote", json=vote, timeout=5)
 
     # Commander announcements may arrive before all votes are collected
     store_if_finalized(node, decision_id, transaction_id)
@@ -306,7 +322,7 @@ def register(node, registry_url):
 
 def main():
     parser = argparse.ArgumentParser(description="Run a single Byzantine temperature-recording node over HTTP.")
-    parser.add_argument("config", help="Path to this node's JSON config file")
+    parser.add_argument("config", help="Path to node JSON config (optional vote_delay in seconds; default 0)")
     args = parser.parse_args()
 
     config = load_config(args.config)

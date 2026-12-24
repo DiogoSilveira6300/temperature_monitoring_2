@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import statistics
 import uuid
 from dataclasses import asdict, dataclass
@@ -9,9 +10,12 @@ from datetime import datetime, timezone
 import requests
 from flask import Flask, jsonify, request
 from collections import Counter
+import time
 
 app = Flask(__name__)
 lock = threading.Lock()
+
+DEFAULT_DECISION_TIMEOUT = 2  # seconds
 
 # Default/fallback value when no (usable) value was received
 RETREAT = None
@@ -34,7 +38,9 @@ CREATE_TABLE_SQL = """
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         device_id TEXT,
         temperature REAL,
-        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+        decision_id TEXT,
+        commander_id TEXT
     )
 """
 
@@ -52,36 +58,43 @@ class Storage:
         self.conn.execute(CREATE_TABLE_SQL)
         self.conn.commit()
 
-    def store(self, device_id, temperature, timestamp):
+    def store(self, device_id, temperature, timestamp, decision_id, commander_id):
         cursor = self.conn.execute(
-            "INSERT INTO temperatures (device_id, temperature, timestamp) VALUES (?, ?, ?)",
-            (device_id, temperature, timestamp),
+            "INSERT INTO temperatures (device_id, temperature, timestamp, decision_id, commander_id) VALUES (?, ?, ?, ?, ?)",
+            (device_id, temperature, timestamp, decision_id, commander_id),
         )
         self.conn.commit()
         return cursor.lastrowid
 
     def all_records(self):
         cursor = self.conn.execute(
-            "SELECT id, device_id, temperature, timestamp FROM temperatures ORDER BY id"
+            "SELECT id, device_id, temperature, timestamp, decision_id, commander_id FROM temperatures ORDER BY id"
         )
         columns = [description[0] for description in cursor.description]
         return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
 class Node:
-    def __init__(self, id, host, port, storage=None):
+    def __init__(self, id, host, port, storage=None, decision_timeout=DEFAULT_DECISION_TIMEOUT):
+        if isinstance(decision_timeout, bool) or not isinstance(decision_timeout, (int, float)):
+            raise ValueError("decision_timeout must be a positive finite number of seconds")
         self.id = id
         self.host = host
         self.port = port
         self.storage = storage if storage is not None else Storage()
+        self.decision_timeout = decision_timeout
         self.peers = []
         
         self.transaction_id = 0
         self.commander_value = {}
         self.peer_votes = {}
         self.current_commander = {}
+        self.decision_deadline = {}
+        self.decision_peers = {}
+        self.decision_peers_lock = threading.Lock()
         
         self.finalized_decisions = set()
+        self.decision_transactions = {}
 
     def set_peers(self, peers):
         self.peers = peers
@@ -93,15 +106,15 @@ class Node:
         timestamp = datetime.now(timezone.utc).isoformat()
         return Reading(device_id, temperature, timestamp)
 
-    def store(self, device_id, temperature, timestamp):
-        return self.storage.store(device_id, temperature, timestamp)
+    def store(self, device_id, temperature, timestamp, decision_id, commander_id):
+        return self.storage.store(device_id, temperature, timestamp, decision_id, commander_id)
 
-    def accept(self, reading, transaction_id):
+    def accept(self, reading, transaction_id, decision_id, commander_id):
         if self.transaction_id > transaction_id:
             print(f"Transaction {transaction_id} rejected due to older transaction ID.")
             return
         self.transaction_id = transaction_id
-        self.store(reading.device_id, reading.temperature, reading.timestamp)
+        self.store(reading.device_id, reading.temperature, reading.timestamp, decision_id, commander_id)
 
 
 def load_config(path):
@@ -114,11 +127,12 @@ def build_node(config):
         config["id"],
         config["host"],
         config["port"],
-        Storage())
+        Storage(),
+        decision_timeout=config.get("decision_timeout", DEFAULT_DECISION_TIMEOUT))
 
     return node
 
-def refresh_peers(node, registry_url):
+def fetch_peers(node, registry_url):
     response = requests.get(
         f"{registry_url.rstrip('/')}/services/all/storage-node",
         timeout=5,
@@ -127,10 +141,26 @@ def refresh_peers(node, registry_url):
     services = response.json()
     instances = services["storage-node"]["instances"]
 
-    node.set_peers([
+    return [
         {"id": instance["id"], "url": instance["url"]}
             for instance in instances if instance["id"] != node.id
-    ])
+    ]
+
+
+def refresh_peers(node, registry_url):
+    node.set_peers(fetch_peers(node, registry_url))
+
+
+def peers_for_decision(node, decision_id, registry_url):
+    with node.decision_peers_lock:
+        with lock:
+            if decision_id in node.decision_peers:
+                return node.decision_peers[decision_id]
+
+        peers = fetch_peers(node, registry_url)
+        with lock:
+            node.decision_peers[decision_id] = peers
+        return peers
 
 
 def store_if_finalized(node, decision_id, transaction_id):
@@ -139,27 +169,33 @@ def store_if_finalized(node, decision_id, transaction_id):
         if decision_id in node.finalized_decisions:
             return
         
+        expired = time.time() >= node.decision_deadline[decision_id]
+
         # Ensure we have a commander and a commander value for this instance
         commander_id = node.current_commander.get(decision_id)
-        if commander_id is None or decision_id not in node.commander_value:
-            return
-
-        # Determine which peers' votes are still needed for this instance
-        all_ids = {node.id} | {peer["id"] for peer in node.peers}
-        # by subtracting the commander and self from all IDs,
-        needed_peers = all_ids - {commander_id, node.id}
-        # and then checking if we have received votes from all needed peers,
+        needed_peers = {peer["id"] for peer in node.decision_peers[decision_id]} - {commander_id}
         current_votes = node.peer_votes.get(decision_id, {})
-        # using issubset to check if all needed peers have voted
-        if not needed_peers.issubset(current_votes.keys()):
+
+        missing_messages = (
+            decision_id not in node.commander_value
+            or not needed_peers.issubset(current_votes)
+        )
+        if not expired and missing_messages:
             return
 
-        # Collect all votes for this instance: the commander's value plus votes from all needed peers.
-        votes = [node.commander_value[decision_id]] + [current_votes[peer_id] for peer_id in needed_peers]
+        if expired and missing_messages:
+            print(
+                f"Node {node.id}: decision {decision_id} timed out; "
+                "missing messages are treated as RETREAT.",
+                flush=True,
+            )
+
+        votes = [node.commander_value.get(decision_id, RETREAT)]
+        votes += [current_votes.get(peer_id, RETREAT) for peer_id in needed_peers]
         
         decision = majority(votes)
         if decision is not None:
-            node.accept(decision, transaction_id)
+            node.accept(decision, transaction_id, decision_id, commander_id)
         
         node.finalized_decisions.add(decision_id)
 
@@ -176,7 +212,9 @@ def store():
 
     # A commander already knows its own reading, so it applies it
     # directly rather than "deciding" via consensus.
-    node.accept(reading, transaction_id)
+    node.accept(reading, transaction_id, decision_id, node.id)
+
+    node.decision_deadline[decision_id] = time.time() + node.decision_timeout
 
     for peer in node.peers:
         requests.post(f"{peer['url']}/announce", json={
@@ -184,31 +222,42 @@ def store():
             "commander_id": node.id,
             "transaction_id": transaction_id,
             "value": asdict(reading),
+            "decision_deadline": node.decision_deadline.get(decision_id),
         }, timeout=5)
 
     return jsonify({
         "status": "proposed",
         "decision_id": decision_id,
         "reading": asdict(reading),
+        "commander_id": node.id,
     }), 200
 
 
 @app.route("/announce", methods=["POST"])
 def announce():
     node = app.config["NODE"]
-    refresh_peers(node, app.config["REGISTRY_URL"])
     data = request.get_json()
     node.log_received("/announce", data)
     decision_id = data["decision_id"]
     commander_id = data["commander_id"]
     transaction_id = data["transaction_id"]
     value = Reading(**data["value"])
+    decision_deadline = data.get("decision_deadline")
+    peers = peers_for_decision(node, decision_id, app.config["REGISTRY_URL"])
 
     with lock:
+        if (decision_id in node.decision_transactions and node.decision_transactions[decision_id] != transaction_id):
+            return jsonify({"error": "Conflicting transaction ID"}), 400
+        node.decision_transactions[decision_id] = transaction_id
+        if decision_id not in node.decision_deadline:
+            node.decision_deadline[decision_id] = (
+                decision_deadline if decision_deadline is not None
+                else time.time() + node.decision_timeout
+            )
         node.commander_value[decision_id] = value
         node.current_commander[decision_id] = commander_id
 
-    for peer in node.peers:
+    for peer in peers:
         # Skip commander
         if peer["id"] == commander_id:
             continue
@@ -218,6 +267,7 @@ def announce():
             "commander_id": commander_id,
             "transaction_id": transaction_id,
             "value": asdict(value),
+            "decision_deadline": node.decision_deadline.get(decision_id),
         }, timeout=5)
 
     # Commander announcements may arrive before all votes are collected
@@ -235,8 +285,18 @@ def vote():
     commander_id = data["commander_id"]
     transaction_id = data["transaction_id"]
     value = Reading(**data["value"])
+    decision_deadline = data.get("decision_deadline")
+    peers_for_decision(node, decision_id, app.config["REGISTRY_URL"])
 
     with lock:
+        if (decision_id in node.decision_transactions and node.decision_transactions[decision_id] != transaction_id):
+            return jsonify({"error": "Conflicting transaction ID"}), 400
+        node.decision_transactions[decision_id] = transaction_id
+        if decision_id not in node.decision_deadline:
+            node.decision_deadline[decision_id] = (
+                decision_deadline if decision_deadline is not None
+                else time.time() + node.decision_timeout
+            )
         # Record or replace this peer's vote for the decision
         node.peer_votes.setdefault(decision_id, {})[from_id] = value
         node.current_commander.setdefault(decision_id, commander_id)
@@ -261,6 +321,12 @@ def stats():
         "median": round(statistics.median(temperatures), 2),
     })
 
+@app.route("/all", methods=["GET"])
+def all_records():
+    node = app.config["NODE"]
+    rows = node.storage.all_records()
+    return jsonify(rows)
+
 def register(node, registry_url):
     service_data = {
         "service": "storage-node",
@@ -272,9 +338,23 @@ def register(node, registry_url):
     response.raise_for_status()
 
 
+def check_deadlines(node):
+    while True:
+        with lock:
+            expired = [
+                (decision_id, transaction_id)
+                for decision_id, transaction_id in node.decision_transactions.items()
+                    if decision_id not in node.finalized_decisions and time.time() >= node.decision_deadline[decision_id]
+            ]
+
+        for decision_id, transaction_id in expired:
+            store_if_finalized(node, decision_id, transaction_id)
+
+        time.sleep(0.1)
+
 def main():
     parser = argparse.ArgumentParser(description="Run a single Byzantine temperature-recording node over HTTP.")
-    parser.add_argument("config", help="Path to this node's JSON config file")
+    parser.add_argument("config", help="Path to node JSON config (optional decision_timeout in seconds; default 2)")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -284,6 +364,7 @@ def main():
     register(node, app.config["REGISTRY_URL"])
     host = config.get("host", "127.0.0.1")
     print(f"Node {node.id} starting at {host}:{config['port']}", flush=True)
+    threading.Thread(target=check_deadlines, args=(node,), daemon=True).start()
     app.run(host=host, port=config["port"])
 
 

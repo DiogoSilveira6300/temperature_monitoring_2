@@ -3,5 +3,6 @@
   "host": "127.0.0.1",
   "port": 5103,
   "m": 1,
+  "decision_timeout": 2,
   "registry_url": "http://127.0.0.1:5050"
 }

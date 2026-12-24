@@ -1,0 +1,9 @@
+{
+  "id": 3,
+  "host": "127.0.0.1",
+  "port": 5104,
+  "m": 1,
+  "traitor": true,
+  "vote_delay": 3,
+  "registry_url": "http://127.0.0.1:5050"
+}
