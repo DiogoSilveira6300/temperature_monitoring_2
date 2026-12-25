@@ -24,11 +24,13 @@ RETREAT = None
 
 # Return the strict-majority value among `values`, or RETREAT if there
 # is no value held by more than half of the votes (e.g. a tie).
-def majority(values):
+def majority(values, decision_id):
     counts = Counter(values)
     value, count = counts.most_common(1)[0]
     if count > len(values) / 2:
         return value
+    print("No strict majority found, returning RETREAT" +
+        " for decision with ID:", decision_id, flush=True)
     return RETREAT
 
 
@@ -99,7 +101,7 @@ class Node:
         self.peers = peers
 
     def log_received(self, endpoint, data):
-        print(f"Node {self.id} received {endpoint}: {data!r}", flush=True)
+        print(f"Received {endpoint}: {data!r}", flush=True)
 
     def create_reading(self, device_id, temperature):
         timestamp = datetime.now(timezone.utc).isoformat()
@@ -166,7 +168,7 @@ def send_peer_message(node, peer, endpoint, payload, deadline):
     remaining = deadline - time.time()
     if remaining <= 0:
         print(
-            f"Node {node.id}: deadline expired before sending {endpoint} to peer {peer['id']}.",
+            f"Deadline expired before sending {endpoint} to peer {peer['id']}.",
             flush=True,
         )
         return
@@ -178,7 +180,7 @@ def send_peer_message(node, peer, endpoint, payload, deadline):
         response.raise_for_status()
     except requests.RequestException as error:
         print(
-            f"Node {node.id}: failed to send {endpoint} to peer {peer['id']}: {error}",
+            f"Failed to send {endpoint} to peer {peer['id']}: {error}",
             flush=True,
         )
 
@@ -209,29 +211,37 @@ def store_if_finalized(node, decision_id, transaction_id):
         needed_peers = {peer["id"] for peer in node.decision_peers[decision_id]} - {commander_id}
         current_votes = node.peer_votes.get(decision_id, {})
 
-        missing_messages = (
-            decision_id not in node.commander_value
-            or not needed_peers.issubset(current_votes)
-        )
+        missing_commander = decision_id not in node.commander_value
+        missing_votes = needed_peers - current_votes.keys()
+        missing_messages = missing_commander or bool(missing_votes)
         if not expired and missing_messages:
             return
 
         if expired and missing_messages:
+            if missing_commander:
+                print(
+                    f"Missing announcement from commander {commander_id!r}, for decision {decision_id}",
+                    flush=True,
+                )
+            if missing_votes:
+                print(
+                    f"Missing votes from peers {sorted(missing_votes, key=str)!r}, for decision {decision_id}",
+                    flush=True,
+                )
             print(
-                f"Node {node.id}: decision {decision_id} timed out; "
-                "missing messages are treated as RETREAT.",
+                f"Decision {decision_id} has missing messages. Missing messages are treated as RETREAT.",
                 flush=True,
             )
 
         votes = [node.commander_value.get(decision_id, RETREAT)]
         votes += [current_votes.get(peer_id, RETREAT) for peer_id in needed_peers]
         
-        decision = majority(votes)
+        decision = majority(votes, decision_id)
         if decision is not None:
             node.accept(decision, transaction_id, decision_id, commander_id)
         else:
             print(
-                f"Node {node.id}: decision {decision_id} could not reach a majority - RETREAT.",
+                f"Decision {decision_id} could not reach a majority - RETREAT.",
                 flush=True,
             )
         
